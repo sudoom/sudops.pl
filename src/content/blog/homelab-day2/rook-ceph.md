@@ -1,7 +1,7 @@
 ---
 title: 'Rook-Ceph: Replicated NVMe Storage on Three Nodes'
 description: 'Rook-Ceph on a 3-node bare-metal OKD cluster: OpenShift SCCs, host networking on the 10G backnet, the CSI-on-SDN trap, and where it ended up.'
-date: 2026-12-03
+date: 2026-12-10
 tags: ['homelab', 'okd', 'kubernetes', 'ceph', 'rook', 'storage', 'gitops']
 authors: ['vd']
 order: 4
@@ -113,9 +113,28 @@ Without it the toolbox sits in `CreateContainerConfigError` and the CSI plugin p
 
 ## The CephCluster on the 10G backnet
 
-The CephCluster CR is where the decisions live. My plan was simple: Ceph daemons on host networking, bound to the 10G storage VLAN, so client traffic and replication both get the fast link. The nodes' primary IP is on the 1G frontend, and Rook's `network.addressRanges` pins Ceph to a different subnet:
+The CephCluster CR is where the network decisions live. There were two of them.
+
+### Where the daemons live
+
+Rook offers three options:
+
+- **Pod network**, the default. Every Ceph daemon gets a pod IP and Ceph traffic runs on the OVN SDN with everything else. The 10G VLAN from the last post would sit unused. It is the easy start, and every pod, CSI included, can reach every daemon.
+- **Host networking.** Daemons bind to node IPs, so they can sit on the 10G interface directly. No extra CNI, nothing between Ceph and the NIC. The catch: whatever talks to Ceph has to reach those node IPs.
+- **Multus.** Ceph gets a dedicated network attachment, which is built for isolation and multi-tenant setups. Here it would put Ceph on the same 10G NIC through macvlan, and the host kernel, which is the RBD client, would need bolting back onto that network.
+
+I picked host networking. I did try Multus later; that's its own post in the Storage series.
+
+### One network or two
+
+Ceph knows two networks. The *public* network is for clients: they talk to the mons, the mgrs and the front side of the OSDs. The *cluster* network is optional and carries only OSD-to-OSD traffic: replication, recovery and heartbeats.
+
+A second network looks like free bandwidth for replication. The [Ceph network docs](https://docs.ceph.com/en/latest/rados/configuration/network-config-ref/) are less keen. With a cluster network, OSDs heartbeat on both networks and report a peer down if either fails. So a broken cluster network next to a working public one gives you OSDs that flap, marked down and up again. Their advice is to skip it unless you need the bandwidth.
+
+I didn't need it. Only one of the two 10G ports is in use, so a second subnet would share the same NIC and add nothing but a second thing to break. My first values put both ranges on the same subnet, which in practice is one network on 10G. That bought one fast lane for clients and replication, no flapping mode, and Ceph data kept off the 1G front network. The nodes' primary IP is on the 1G frontend, so Rook's `network.addressRanges` pins Ceph to the backnet:
 
 ```yaml
+# components/storage/ceph-cluster/templates/cephcluster.yaml (rendered)
 network:
   provider: host
   addressRanges:
@@ -127,7 +146,7 @@ network:
 
 (This chart was later replaced by upstream's `rook-ceph-cluster` wrapper. More on that at the end.)
 
-Host networking means a Ceph daemon binds to a node IP instead of getting a pod IP. No CNI in the data path, and I can choose the interface. The cluster came up healthy, three mons and three OSDs. The dashboard showed the OSD addresses I wanted:
+The cluster came up healthy, three mons and three OSDs. The dashboard showed the OSD addresses I wanted:
 
 ![OSD table in the Ceph dashboard: three NVMe OSDs, public and cluster addresses on 192.168.10.x](./day2-ceph-osds.png)
 
@@ -210,6 +229,7 @@ The toolbox is on the host network and reaches everything. The CSI pod reaches t
 The OSDs are reachable from the SDN if their public side is on a subnet the SDN can reach. That's the frontend:
 
 ```yaml
+# components/storage/ceph-cluster/templates/cephcluster.yaml (rendered)
 network:
   provider: host
   addressRanges:
@@ -234,7 +254,7 @@ After that `ceph osd metadata` showed the new front address:
 "front_addr": "[v2:192.168.1.7:6800/...,v1:192.168.1.7:6801/...]"
 ```
 
-PVC bound, pod mounted, life was good. On paper, every client write now crosses a 1G NIC, which tops out around 118 MB/s. Replication stays on the 10G backnet, so recovery isn't affected.
+PVC bound, pod mounted, life was good. It also made public and cluster two different subnets, exactly the two-network setup the Ceph docs warn about. On paper, every client write now crosses a 1G NIC, which tops out around 118 MB/s. Replication stays on the 10G backnet, so recovery isn't affected.
 
 I'm keeping this stage on purpose. It is the cluster as it ran for a while, and a later post in the Storage series benchmarks it properly. I'm not going to claim here how much the 1G link actually cost, because I measured that later and the answer wasn't what I expected.
 
@@ -419,9 +439,9 @@ After anything that touches the network or the CSI drivers, I run two checks:
 
 ## Where it ended up
 
-The cluster you'd build from my repo today is not the one above. About a month after the first build, after the Multus attempt, I tore Rook down and rebuilt it from Git alone, as a test that the repo is the whole truth. The CephCluster is now deployed through upstream's `rook-ceph-cluster` chart, wrapped in `components/storage/rook-ceph-cluster/`. Some things changed in that rebuild, some later.
+The cluster you'd build from my repo today is not the one above. About a month after the first build, after the Multus attempt (rolled back, its own post in the Storage series), I tore Rook down and rebuilt it from Git alone, as a test that the repo is the whole truth. The CephCluster now comes from upstream's `rook-ceph-cluster` chart, wrapped in `components/storage/rook-ceph-cluster/`.
 
-**Host networking with address ranges, on the backnet again.** The first fix is gone. Both ranges are `192.168.10.0/24`:
+**Host networking with address ranges, on the backnet again.** The first fix is gone. Both ranges are `192.168.10.0/24` again, so it's back to one network:
 
 ```yaml
 # components/storage/rook-ceph-cluster/values.yaml
@@ -436,9 +456,9 @@ network:
     requireMsgr2: true
 ```
 
-`addressRanges` is not optional. Without it, Rook uses the node IP the kubelet registered, and on these nodes that's the 1G frontend address, so the OSD traffic lands on the 1G NIC. With it, the OSDs bind to whichever interface has an address in the range. The mons don't: they still advertise the 1G address Rook takes from the kubelet, which is fine. A client fetches the cluster map from a mon once, then all data goes to the OSDs over 10G.
+`addressRanges` is not optional. Without it, Rook uses the node IP the kubelet registered, the 1G frontend address, and OSD traffic lands on the 1G NIC. With it, the OSDs bind to the interface with an address in the range. The mons still advertise the 1G address, which is fine: they only hand out the cluster map.
 
-**The CSI controller on the host network.** The trap was that the controller pods sit on the SDN. The fix that stuck is to move them off it. A controller with `hostNetwork: true` has the node's IP, so it reaches the backnet directly. Since Rook 1.20 the CSI Driver comes from a separate chart, `ceph-csi-drivers`, and the setting goes there:
+**The CSI controller on the host network.** The trap was that the controller pods sit on the SDN, so the fix that stuck moves them off it. With `hostNetwork: true` the controller has the node's IP and reaches the backnet directly. Since Rook 1.20 the CSI Driver comes from a separate chart, `ceph-csi-drivers`:
 
 ```yaml
 # components/operators/rook-ceph/values.yaml
@@ -452,19 +472,74 @@ ceph-csi-drivers:
         replicas: 2
 ```
 
-The node plugin, which mounts volumes, was always on the host network, which is why mounts worked even while provisioning didn't. In Rook 1.19 the operator setting for this (`CSI_ENABLE_HOST_NETWORK`) never reached the controller, so a small separate chart patched the Driver until the 1.20 upgrade. One more thing I tried: OVN-Kubernetes `routingViaHost: true`. A pod can then reach a backnet address on its own node, but not on another. It's still on, but it doesn't solve the cross-node case.
+The node plugin, which mounts volumes, was always on the host network, which is why mounts worked while provisioning didn't. In Rook 1.19 the operator setting (`CSI_ENABLE_HOST_NETWORK`) never reached the controller, so a small chart patched the Driver until the 1.20 upgrade. OVN-Kubernetes `routingViaHost: true` doesn't help: a pod can then reach a backnet address on its own node, but not on another.
 
-**`requireMsgr2: true`.** Clients get the mons' v2 port, 3300, and new kernel RBD mappings use msgr2. I switched that on during the upgrade work. Mappings made earlier keep the old protocol until they're remapped.
+**`requireMsgr2: true`.** Clients get the mons' v2 port, 3300, and new kernel RBD mappings use msgr2. Mappings made earlier keep the old protocol until they're remapped.
 
-**Three of the bootstrap Jobs.** A rebuild should not need any hand-typed `ceph` commands, so the things Ceph keeps as its own internal state are set by Jobs in the chart that run after the cluster is up:
+**Three bootstrap Jobs.** A rebuild should need no hand-typed `ceph` commands, so the chart sets Ceph's own internal state with idempotent Jobs once the cluster is up:
 
-- **The CSI caps fix.** On one rebuild the `csi-rbd-provisioner` user came up without its `osd` capability. Authentication to the mons worked and every write hung, with the same "operation already exists" symptom as before. Rook's source creates the user with that cap and I never reproduced it, so the cause is unknown. The Job restates the full caps with `ceph auth caps`, which makes it safe to run every time.
-- **The `pg_num` floor.** A new pool starts with one placement group, and the autoscaler didn't raise it. A Job sets `pg_num` to 128 on the NVMe pool if it is lower. The reasoning behind 128 is in a later post.
-- **The `.mgr` CRUSH rule.** Ceph creates its internal `.mgr` pool itself, on the default rule that targets every drive type. With one device class that is harmless. With two it quietly puts manager PGs on the wrong drives. A Job pins `.mgr` to the NVMe rule, because a fresh bootstrap would otherwise recreate the problem.
+- **CSI caps.** On one rebuild `csi-rbd-provisioner` came up without its `osd` cap: mon auth worked, every write hung with the same "operation already exists" symptom. I never found the cause. The Job restates the full caps with `ceph auth caps`.
+- **`pg_num` floor.** A new pool starts with one placement group and the autoscaler didn't raise it. The Job sets the NVMe pool to 128 if it is lower. Why 128 is in a later post.
+- **`.mgr` CRUSH rule.** Ceph creates its `.mgr` pool on the default rule, which targets every drive type. With a second device class that puts manager PGs on the wrong drives, so the Job pins `.mgr` to the NVMe rule.
 
-All of them are idempotent. They look like clutter and they are what lets the cluster rebuild itself.
+They look like clutter, and they are what lets the cluster rebuild itself.
 
-Multus was tried and rolled back. That story is its own post, coming in the Storage series.
+### What a write actually does
+
+A pod writes to a file. Its volume is a bind mount of an ext4 filesystem on `/dev/rbdN`, which the CSI node plugin mapped on the host when the volume was staged. The kernel RBD client on the node does the I/O, from the host network stack. **The pod's network is never on the storage path**: a volume is a mount, not a socket. That's why "pods can't reach 192.168.10.x" doesn't matter for RBD volumes. It matters for a pod that talks to storage itself, like an S3 client.
+
+<!-- DIAGRAM: day2-ceph-write-path.png (ASCII sketch, redraw in Excalidraw)
+
+ node5
+ ┌───────────────┐
+ │ pod           │  write("/data/x")      no pod network involved
+ │ (OVN netns)   │
+ └──────┬────────┘
+        │ bind mount
+        ▼
+ ┌───────────────┐
+ │ ext4 /dev/rbd0│  node5 kernel, mapped by csi-rbdplugin (hostNetwork)
+ │ krbd/libceph  │  CRUSH: object → PG → primary OSD (computed locally)
+ └──┬─────────┬──┘
+    │ (1)     │ (2)        host network stack, not OVN
+    ▼         ▼
+ 1G front   10G backnet 192.168.10.3 (VLAN 10)
+    │          │
+    ▼          │ (2) client write → primary OSD (msgr2)
+ mons a/b/c    ▼
+ 192.168.1.7/8/9   ┌──────────────┐
+ (map only)        │ primary OSD  │ e.g. osd.0 on node4, 192.168.10.2
+                   └──┬────────┬──┘
+                      │ (3)    │ (3)  replication, same backnet
+                      ▼        ▼
+                 replica    replica
+                 node5      node6
+                      └─ ack ──┘
+                           ──► primary acks the client after 3 copies ──► write() returns
+
+  Colours: (1) thin grey (1G), (2) and (3) thick teal (10G).
+-->
+
+Three kinds of traffic:
+
+1. **Control.** The client keeps a session to one mon (msgr2, port 3300) for the cluster map and its updates. A few KB, over the 1G front network, since the mons are on 192.168.1.7/8/9.
+2. **Data.** The client works out placement itself with CRUSH: object, placement group, primary OSD. No lookup. It sends the write to the primary over 10G.
+3. **Replication.** The primary forwards the write to the two replica OSDs over the same backnet, and acks the client once every copy in the acting set (normally all three) is committed.
+
+A read is only step 2, from the primary back to the client.
+
+There is no "node5 pod, node6 PV". An RBD image is cut into 4 MiB objects spread across the pool's PGs, so every PV lives on all three nodes, and each OSD is primary for about a third of it.
+
+| | Best case | Typical |
+|---|---|---|
+| Read | primary is local | 10G hop to a remote primary |
+| Write | primary is local, plus 2 parallel 10G replications | 10G hop to the primary, plus 2 replications |
+
+With size 3 on 3 hosts, every write crosses 10G. And because public and cluster share one subnet, steps 2 and 3 share the same NIC.
+
+If a node's backnet NIC goes down, its OSDs are marked down and every RBD pod on it hangs. The 1G front network isn't harmless either: the mons live there, so when it blipped once, Ceph lost quorum and marked every OSD down until it came back.
+
+Since every node holds a full copy, every read could be local. The kernel client can do that with `read_from_replica=localize`, which Ceph CSI calls read affinity and Rook turns on with `csi.readAffinity` in the CephCluster spec. It's not enabled here, and I haven't tested it on this Rook and kernel version yet.
 
 ## Lessons
 
